@@ -1,0 +1,5 @@
+#!/bin/bash
+# MSAPE-ML-SP physics-core downscaler launcher. Run from anywhere:
+#   ./msape preprocess | inputs | train | test   (see: ./msape --help)
+cd "$(dirname "$0")"
+exec python msapi.py "${@:---help}"

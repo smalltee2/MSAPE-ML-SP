@@ -1,0 +1,162 @@
+# MSAPE-ML-SP model namelist (template; run/render_namelists.py fills ${...} from config/msape.env and @...@ from the
+# GCM and scenario lists). These are the settings of the physics-core runs of the paper (run_version v7i); the trained
+# runs record them in run_stamp.json, and evaluation and application rebuild the model from that stamp.
+# MSAPE-ML-SP : physics-constrained spatial downscaler (PIML rebuild)
+#
+# This namelist drives scripts/build_piml_inputs.py and scripts/train_piml.py.
+# It is NOT the old namelist_model_*.yaml: that drove the per-pixel random
+# forest with physics-as-features, which this replaces.
+
+piml:
+  intermediate_dir: "${MSAPE_INTERMEDIATE}"
+  output_dir: "${MSAPE_RUNS}"
+  dem_path: "${MSAPE_DEM}"
+  # grid_file: taken from obs_<var>_regridded.nc unless set explicitly
+
+  # 10 target cells per side = 1.0 deg, close to the 1.25-1.87 deg native
+  # spacing of the ensemble. MUST match the factor used when terrain.nc was
+  # built: the conservation term and elev_anom both refer to these blocks.
+  coarse_factor: 10
+
+  # Single driving GCM (decision, Sep 23): MRI-ESM2-0 - finest native
+  # atmospheric grid among the members held (~1.1 deg), among the better
+  # CMIP6 models for the Asian monsoon in regional evaluations, and every
+  # daily variable the physics core needs (tas, tasmax, tasmin, pr, sfcWind,
+  # huss, psl) held on CDS for historical, ssp245 and ssp585. The other
+  # members stay on disk for a later multi-model check; they are not used.
+  models: @MODELS@
+  scenarios: @SCENARIOS@
+
+  # GCM fields the network sees. sfcWind enters through the orographic
+  # channel (w_oro, steadiness), which is appended automatically - it is not
+  # listed here. tasmax/tasmin MUST be here: the head builds them as
+  # tas +/- learned offsets, and with only tas as input the projected change
+  # in diurnal range would be whatever the historical relation extrapolates
+  # to, not what the GCM says.
+  # huss (kg/kg) and psl (Pa) feed the moist physics: saturation
+  # adjustment, moist-adiabatic lapse rate, orographic condensation.
+  predictors: ["tas", "tasmax", "tasmin", "pr", "huss", "psl", "uas", "vas"]
+  # v5: uas, vas added for EVERY arch - the Kuo convective source is built
+  # from them, so the CNN must see the same information for a fair test.
+
+  patch:
+    size: 60            # 6.0 deg
+    stride: 30          # must be a multiple of coarse_factor
+    min_valid_frac: 0.5
+    full_coverage: true   # v7h (Oct 25 audit): every land cell in a training patch (9 % never was)
+
+  loss:
+    # Relative to the data term at 1.0. Conservation and lapse are
+    # REGULARISERS: raised until they bind, not until they dominate. Set
+    # either to 0 for the ablation runs that test whether it earned its place.
+    w_conservation: 0.1     # cnn baseline only
+    w_lapse: 0.1            # cnn baseline only
+    # physics core: weak priors on its free parameters
+    w_lapse_prior: 0.01     # effective lapse rate toward WRF's 6.5 K/km
+    w_bias_l2: 0.01         # block-scale bias correction toward zero
+    # Rain loss (decision, Sep 24). bgamma: Bernoulli-gamma likelihood around
+    # the physics core's conserved mean (wet-day probability + gamma shape
+    # learned). log_mse: the original log1p-MSE - its optimum sits far below
+    # the conditional mean for skewed daily rain, which produced a 43-47 %
+    # dry bias vs CHIRPS on 2010-2014 (eval_merra2_2010-2014). bgamma runs
+    # are written to <tag>_bg so the log_mse runs stay for comparison.
+    pr_likelihood: "bgamma"
+    w_pr_nll: 1.0           # weight of the rain NLL relative to the T terms
+    # Block rain budget (decision, Sep 25): linear-space squared error of the
+    # 1-deg block-mean daily rain, scaled by the training pr std. The bgamma
+    # runs alone were 21-25 % dry IN-SAMPLE (2005-2009) - estimator bias, not
+    # non-stationarity; this term pins the water budget. 0 = off.
+    # 4.0: the term's curvature in log-mean is ~2(ob/s)^2 ~ 0.5 per block
+    # (ob ~6 mm/d block mean, s ~12 mm/d cell std), the NLL's ~0.5; weight 1
+    # would only halve the bias, 4 should leave ~1/5 of it. Check in-sample.
+    # v4 (Sep 26): 0 - the physics arms cannot satisfy it (their block rain
+    # is the driver's), and the unsatisfiable gradient degraded temperature.
+    # v3 used 4.0.
+    w_pr_mass: 0.0
+    # v4: squared relative error of the BATCH rain total - the water budget
+    # only, ~0 once it is right (losses.budget_loss)
+    # 1.0 (v5 value). v6 tried 5.0 (Sep 28-30) and everything got WORSE: the
+    # term did not shrink (0.050 vs 0.049) - the ~22 % batch-total error is
+    # day-level MERRA-2 vs CHIRPS noise, not bias - so the larger weight only
+    # added an unsatisfiable gradient (T loss part 0.119 vs 0.092; tasmin RMSE
+    # 1.18 vs 1.05 K; pr clim pattern r 0.70 vs 0.81). Same lesson as v3.
+    w_pr_budget: 1.0
+
+  train:
+    # PERFECT PROGNOSIS (decision, Sep 23): the physics core is trained on
+    # REANALYSIS coarse fields (MERRA-2: no CDS queue, and independent of
+    # the ERA5-derived AgERA5 target), synchronised day by day with the
+    # AgERA5 / CHIRPS targets, and then APPLIED to the GCM(s) in `models`.
+    # A free-running GCM's days are not the observations' days, so a per-day
+    # loss against obs cannot learn the physics from GCM input (diag_batch,
+    # Sep 23: neutral-physics RMSE 3.8 K vs 4.9 K observed std, eps -> 0).
+    member: "merra2"
+    scenario: "historical"
+    val_years: [2010, 2011, 2012, 2013, 2014]   # the held-out block
+    test_years: []
+    batch_size: 16
+    width: 64
+    epochs: 40
+    steps_per_epoch: 400
+    validation_steps: 100
+    learning_rate: 0.001
+    # constant | cosine (decay to 1 % over epochs x steps_per_epoch). Every
+    # constant-rate run so far has its training loss rising after epoch ~10.
+    lr_schedule: "constant"   # v3 used cosine; the rising loss was data order, not lr
+    # appended to the run directory: v1 = log1p-MSE, v2 = bgamma (Sep 24),
+    # v3 = bgamma + block rain budget + cosine lr (Sep 25)
+    # v4 = bgamma + batch budget, constant lr (Sep 26; block-QM driver dropped)
+    # v5 = v4 + uas/vas inputs + Kuo convective source (Sep 27)
+    # v6 = v5 + batch budget weight 5 (Sep 28) - rejected, see loss.w_pr_budget
+    # v7 was to be "v5 settings + resid arm". Settings ARE v5, so the resid arm
+    # trains under the v5 tag and is compared with the existing v5 arms (Sep 30).
+    # 850-hPa tests (Sep 30) failed -> no new inputs; physics set stays v5.
+    run_version: "v7i"
+    # ---- v7h (Oct 25 audit; PIML/AUDIT_2026-10-25.md; Tum's choices) ----
+    conv_suffix: "_ps"        # Kuo source at the driver's surface pressure (3_inputs/build_convective.py --surface-pressure)
+    pwet_mode: "det_pr"       # p_wet, alpha from the deterministic rain + cell x month table (piml/raindist.py)
+    mu_wet_max: 150           # mm/day cap of the conditional wet-day mean (1.6 x the largest CHIRPS 1981-2009 cell x month SDII, 92.1)
+    pr_trunc: {q: 0.999, cap_mm: 600}   # stochastic draw <= min(gamma 99.9 % quantile, 600 mm/day; CHIRPS 1981-2009 max 563)
+    driver_datum: true        # lapse from the driver's own surface height z_drv (3_inputs/build_driver_orog.py)
+    datum_gamma: 0.0065       # v7i: datum term at a fixed lapse (K/m, WRF real.exe); trunk lapse on the sub-grid anomaly only
+    driver_land_only: true    # driver blur over land cells only (no sea air in narrow land)
+    # v7 (Oct 18, gap plan option A): block corrections b_T, b_P, eps_k as
+    # block x calendar-month tables (no state dependence -> no warming damping)
+    # and sub-grid cell x month maps (temperature offset, half-range factors,
+    # rain redistribution), for the physics core AND the CNN. Off here so the
+    # v5 runs keep their meaning; the v7 runs use namelist_piml_v7.yaml
+    # (identical except place_season: true, run_version: v7).
+    place_season: true
+    block_anomalies: true     # v7c: weather term of the block corrections (3_inputs/build_block_anomalies.py)
+    hr_unit_mean: true        # v7c: half-range maps keep the block mean
+    pwet_table: false         # v7h: replaced by pwet_mode det_pr (v7c had a cell x month p_wet offset)
+    smooth_blocks: true       # v7d (Oct 23, option B): smooth block reconstruction built into the core (approximate conservation, no block steps)
+    driver_sigma: 5           # v7f: Gaussian blur (cells) of the driver channels before the model (removes driver-grid lines)
+    map_sigma: 1              # v7g: Gaussian blur (cells) of the cell x month maps (no patch-edge marks)
+    smooth_sigma: 5           # v7e: Gaussian blur (cells) of the block reconstruction, removes the bilinear kinks at block centres
+    # v7e: the network's terrain inputs without a 1-deg block signature (same roles as elev_anom / elev_subgrid_std)
+    static_channels: ["elev", "elev_anom_s", "elev_subgrid_std_s", "slope", "aspect_sin", "aspect_cos", "land_frac"]
+    # driving rain the model is trained on: "pr" (raw) or "prbc-qm" /
+    # "prbc-ratio" (1-deg block-corrected, 3_inputs/build_pr_driver_bc.py;
+    # choose with 5_evaluate/diag_block_pr.py)
+    pr_driver: "pr"          # raw MERRA-2 (decision Sep 26: no input or target adjustment; fixes go into the model)
+    chunk_days: 32
+    norm_days: 200
+    # Physics-strict (the paper's main configuration once validated): the
+    # trunk does NOT see the orographic forcing; it reaches the rain only
+    # through eps*S. With it visible, the free redistribution factor m
+    # reproduces any windward/lee pattern and the optimiser switches the
+    # physics pathway off (eps -> 0.009, MERRA-2 run, Sep 23). The free
+    # configuration (physics_strict: false) is the ablation arm.
+    physics_strict: true
+    hide_from_trunk: ["w_oro", "steadiness", "S_kuo", "a_tas", "a_tasmax", "a_tasmin", "a_pr", "a_huss", "a_psl", "a_uas", "a_vas"]
+    # Kuo convective rain source (v5, Sep 27; piml/convective.py, built by
+    # 3_inputs/build_convective.py after diag_convergence said BUILD): an
+    # input channel for every arch; the physics core adds eps_k * S_kuo to
+    # the block rain it conserves (strict arm: physics pathway only).
+    convective: true
+    m_range: [0.2, 3.0]           # free arm
+    m_range_strict: [0.5, 2.0]    # strict arm
+    workers: 2          # parallel data loaders; 2 keep the queue full at ~1/4 the memory of 4
+    loader: "process"   # process: one OS process per worker (own HDF5 lock, own
+                        # memory); thread: threads inside the training process

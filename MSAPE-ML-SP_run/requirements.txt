@@ -1,0 +1,21 @@
+# Third-party packages imported by this package (detected from its import statements).
+# Two environments are used (README, "Environments"); exact versions of the paper's environments are written on the
+# development machine by build_tools/export_envs.sh.
+#
+# PY_ML  (training, evaluation, application): tensorflow, numpy, scipy, xarray, netCDF4, h5netcdf, pandas, pyyaml, joblib, matplotlib, pytest
+# PY_PREP (downloads, regridding, terrain inputs): numpy, scipy, xarray, netCDF4, h5netcdf, pandas, pyyaml, joblib,
+#                                                  requests, earthaccess, cdsapi>=0.7.2
+tensorflow
+numpy
+scipy
+xarray
+netCDF4
+h5netcdf
+pandas
+pyyaml
+joblib
+pytest
+requests
+earthaccess
+cdsapi>=0.7.2
+matplotlib
